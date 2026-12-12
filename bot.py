@@ -1,18 +1,18 @@
 """
-Deriv AO + AC Breakout Bot  (API v1)
+Deriv MACD + AO Breakout Bot  (API v1)
 -------------------------------------------------------
 Strategy (run independently per symbol), 5-minute candles, 1-minute trades:
 
-Step 1 - Momentum (either trigger):
-  Trigger 1: AO and AC BOTH cross the zero line in the same direction,
-             within CROSS_GAP candles of each other.
-  Trigger 2: ONE of AO/AC crosses the zero line, and the OTHER shows a
-             "loose saucer" in the same direction (measurable, see below).
-             The other indicator does not need to cross zero.
+Step 1 - Momentum: the MACD line crosses its signal line in the trade
+  direction, and the Awesome Oscillator (AO) confirms by crossing the zero
+  line in the same direction within CROSS_GAP candles of the MACD cross
+  (or, if AO_MUST_CROSS_ZERO is False, by simply being on the right side of
+  zero).
 
-Step 2 - Structure: the signal candle (latest closed candle) must close
-  beyond the swing high (bullish) or swing low (bearish) of the prior
-  STRUCTURE_LOOKBACK candles.
+Step 2 - Breakout: a candle must close beyond the swing high (bullish) or
+  swing low (bearish) of the prior STRUCTURE_LOOKBACK candles, and then the
+  next CONTINUATION_CANDLES candle(s) must keep making higher highs (bullish)
+  or lower lows (bearish). The trade is placed at that candle's close.
 
 Step 3 - Trade in the confirmed direction.
 
@@ -23,24 +23,21 @@ Definitions:
   of the CROSS_GAP window, so CROSS_GAP = 2 means the two crosses can be at
   most 2 candles apart.
 - The latest cross must be at most MOMENTUM_MAX_AGE candles old at the signal
-  candle, and the crossed indicator must still be on the correct side of zero.
-- Saucer (bullish): the last SAUCER_BARS bars of the indicator are each higher
-  than the one before, preceded by a falling bar, and the total rise from the
-  low bar is at least SAUCER_MIN_ATR x ATR. Bearish is the mirror image.
-  Based on bar HEIGHT changes, not platform colors.
+  candle, and the crossed indicator must still be on the correct side.
 - Duplicate protection: one trade per crossover event, plus a per-symbol
   cooldown of COOLDOWN_CANDLES candles after a successful trade.
 - Optional filters: breakout buffer (ATR-based) and candle body strength.
 - Rest period: no trades Friday 6 PM to Saturday 6 PM (Jamaica time).
-- Choppy-market filter: skips breakouts when ADX is low or ATR is well below
+- Choppy-market filter: skips signals when ADX is low or ATR is well below
   its recent average (sideways / quiet markets).
-- Loss circuit breaker: pauses all trading after N losses in a row (for a few
-  hours) or when the day's net loss reaches a cap (for 12 hours).
+- Loss circuit breaker: pauses all trading for 6 hours after a loss at the $2
+  stake, or for 12 hours when the day's net loss reaches a cap.
   Results are read back from Deriv after each contract expires.
 - Trade log: every settled trade is appended to a CSV. Run
   `python bot-4.py report` for win rate by symbol, trigger, ADX band and hour.
-- Stake ladder (per symbol): each symbol steps through fixed percentages of
-  BANKROLL - down after a loss, up after a win - between a floor and a cap.
+- Stake ladder (shared by all symbols): $2 / $4 / $6 (percentages of BANKROLL).
+  A win steps up one rung; any loss drops straight to the first rung ($2); a
+  loss while at that $2 stake pauses all trading for 6 hours.
   The stake is never doubled to win losses back. A total-at-risk limit caps
   the combined stake of all open trades across the three symbols.
 
@@ -81,23 +78,23 @@ BANKROLL      = 10           # the amount the percentages below apply to
 DURATION      = 1
 DURATION_UNIT = "m"
 
-# --- AO / AC settings ---
-AC_SMA_PERIOD = 5            # AC = AO - SMA(AO, 5)  (standard Bill Williams)
-MIN_CANDLES   = 50           # AO needs 34, AC needs ~38; extra buffer
+# --- AO / MACD settings ---
+MACD_FAST     = 12
+MACD_SLOW     = 26
+MACD_SIGNAL   = 9
+MIN_CANDLES   = 50           # AO needs 34, MACD needs ~35; extra buffer
 ATR_PERIOD    = 14
 
 # --- Momentum triggers ---
-TRIGGER1_ENABLED   = False   # both AO and AC cross zero close together
-TRIGGER2_ENABLED   = True     # one crosses zero + other shows a loose saucer
-CROSS_GAP          = 3       # max candles between the AO and AC crosses
+AO_MUST_CROSS_ZERO = True    # AO must cross zero close to the MACD cross; False =
+                             # AO only has to be on the correct side of zero
+CROSS_GAP          = 3       # max candles between the MACD cross and AO cross
 MOMENTUM_MAX_AGE   = 3       # latest cross must be at most this old
-SAUCER_BARS        = 2       # consecutive rising/falling bars after a reversal bar
-SAUCER_MIN_ATR     = 0.05    # min total move of the saucer, as a fraction of ATR
 
 # --- Breakout requirement (master switch) ---
-# False = no breakout or continuation check at all: the saucer signal (plus the
-# choppy-market filter) is enough. True = also require the breakout rules below.
-BREAKOUT_ENABLED   = False
+# False = no breakout or continuation check at all: the MACD + AO signal (plus
+# the choppy-market filter) is enough. True = also require the breakout rules.
+BREAKOUT_ENABLED   = True
 
 # --- Structure filter ---
 STRUCTURE_LOOKBACK = 25      # candles to look back for swing high/low
@@ -346,56 +343,54 @@ def last_cross(series: pd.Series, direction: str, max_back: int):
     return None
 
 
-def has_saucer(series: pd.Series, direction: str, atr: float) -> bool:
+def last_signal_cross(diff: pd.Series, direction: str, max_back: int):
     """
-    Loose saucer based on bar height changes:
-      up:   a falling bar, then SAUCER_BARS consecutive rising bars, with the
-            total rise from the low bar >= SAUCER_MIN_ATR x ATR.
-      down: a rising bar, then SAUCER_BARS consecutive falling bars, with the
-            total fall from the high bar >= SAUCER_MIN_ATR x ATR.
-    The indicator may be above or below zero.
+    Age (0 = signal candle) of the most recent MACD / signal-line crossover in
+    `direction` within the last max_back candles. `diff` is MACD line minus
+    signal line. The MACD line must still be on the correct side of its signal
+    line on the signal candle. Returns None if there is no such cross.
     """
-    n = SAUCER_BARS
-    diffs = series.diff()
-    recent = diffs.iloc[-n:]
-    before = diffs.iloc[-(n + 1)]
-    min_move = SAUCER_MIN_ATR * atr
+    last = diff.iloc[-1]
+    if direction == "up" and not last > 0:
+        return None
+    if direction == "down" and not last < 0:
+        return None
 
-    if direction == "up":
-        if not ((recent > 0).all() and before < 0):
-            return False
-        return (series.iloc[-1] - series.iloc[-(n + 1)]) >= min_move
-    else:
-        if not ((recent < 0).all() and before > 0):
-            return False
-        return (series.iloc[-(n + 1)] - series.iloc[-1]) >= min_move
+    for k in range(max_back + 1):
+        idx = -1 - k
+        prev, cur = diff.iloc[idx - 1], diff.iloc[idx]
+        if direction == "up" and prev <= 0 < cur:
+            return k
+        if direction == "down" and prev >= 0 > cur:
+            return k
+    return None
 
 
-def detect_momentum(df, ao, ac, direction: str, atr: float):
+def detect_momentum(df, ao, macd_diff, direction: str):
     """
-    Returns (trigger_name, cross_candle_epoch) if a momentum setup exists in
+    Returns (trigger_name, cross_candle_epoch) if a MACD + AO setup exists in
     `direction`, otherwise None. The cross_candle_epoch identifies the
     crossover event so the same event is never traded twice.
     """
     lookback = MOMENTUM_MAX_AGE + CROSS_GAP
-    k_ao = last_cross(ao, direction, lookback)
-    k_ac = last_cross(ac, direction, lookback)
+    k_macd = last_signal_cross(macd_diff, direction, lookback)
+    if k_macd is None:
+        return None
 
-    # Trigger 1: both cross zero within CROSS_GAP candles of each other
-    if (TRIGGER1_ENABLED and k_ao is not None and k_ac is not None
-            and abs(k_ao - k_ac) <= CROSS_GAP
-            and min(k_ao, k_ac) <= MOMENTUM_MAX_AGE):
-        newest = min(k_ao, k_ac)
-        return "T1_both_cross", candle_id(df, -1 - newest)
+    if AO_MUST_CROSS_ZERO:
+        k_ao = last_cross(ao, direction, lookback)
+        if (k_ao is None or abs(k_ao - k_macd) > CROSS_GAP
+                or min(k_ao, k_macd) > MOMENTUM_MAX_AGE):
+            return None
+        newest = min(k_ao, k_macd)
+    else:
+        ao_last = ao.iloc[-1]
+        ao_ok = ao_last > 0 if direction == "up" else ao_last < 0
+        if not ao_ok or k_macd > MOMENTUM_MAX_AGE:
+            return None
+        newest = k_macd
 
-    # Trigger 2: one crosses zero, the other shows a loose saucer
-    if TRIGGER2_ENABLED:
-        for crossed_k, other in ((k_ao, ac), (k_ac, ao)):
-            if (crossed_k is not None and crossed_k <= MOMENTUM_MAX_AGE
-                    and has_saucer(other, direction, atr)):
-                return "T2_cross_plus_saucer", candle_id(df, -1 - crossed_k)
-
-    return None
+    return "MACD_AO", candle_id(df, -1 - newest)
 
 
 # ====== STRUCTURE + FILTERS ======
@@ -510,7 +505,10 @@ def check_signal(df: pd.DataFrame):
     ao = ta.momentum.AwesomeOscillatorIndicator(
         high=df["high"], low=df["low"]
     ).awesome_oscillator()
-    ac = ao - ao.rolling(AC_SMA_PERIOD).mean()
+    macd_diff = ta.trend.MACD(
+        close=df["close"], window_slow=MACD_SLOW, window_fast=MACD_FAST,
+        window_sign=MACD_SIGNAL
+    ).macd_diff()
     atr_series = ta.volatility.AverageTrueRange(
         high=df["high"], low=df["low"], close=df["close"], window=ATR_PERIOD
     ).average_true_range()
@@ -520,7 +518,7 @@ def check_signal(df: pd.DataFrame):
     close_price = df["close"].iloc[-1]
 
     for direction, signal in (("up", "CALL"), ("down", "PUT")):
-        momentum = detect_momentum(df, ao, ac, direction, atr)
+        momentum = detect_momentum(df, ao, macd_diff, direction)
         if momentum is None:
             continue
 
@@ -557,7 +555,7 @@ def check_signal(df: pd.DataFrame):
         if not body_is_strong(df, direction, offset):
             print(f"  {trigger} {direction} rejected: weak candle body.")
             continue
-        print(f"  {trigger} {direction}: saucer signal confirmed"
+        print(f"  {trigger} {direction}: MACD + AO signal confirmed"
               f"{'' if BREAKOUT_ENABLED else ' (no breakout required)'}.")
 
         return signal, signal_epoch, trigger, (direction, cross_epoch), info
@@ -1177,7 +1175,8 @@ async def main():
     print(f"Bot started (5m breakout mode, 1m trades). Running on: {', '.join(active)}")
     if DISABLED_SYMBOLS:
         print(f"Disabled symbols: {', '.join(DISABLED_SYMBOLS)}")
-    print(f"Triggers: T1={TRIGGER1_ENABLED} T2={TRIGGER2_ENABLED} | "
+    print(f"Momentum: MACD({MACD_FAST},{MACD_SLOW},{MACD_SIGNAL}) cross + AO "
+          f"({'zero cross' if AO_MUST_CROSS_ZERO else 'side of zero'}) | "
           f"Buffer={BREAKOUT_BUFFER_ENABLED} Body={BODY_FILTER_ENABLED}")
     print(f"Breakout required: {BREAKOUT_ENABLED}"
           + (f" | continuation {CONTINUATION_ENABLED} "
