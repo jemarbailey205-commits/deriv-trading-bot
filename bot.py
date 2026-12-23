@@ -71,7 +71,7 @@ except ImportError:
 API_TOKEN     = os.environ.get("DERIV_API_TOKEN")
 APP_ID        = os.environ.get("DERIV_APP_ID")
 
-SYMBOLS       = ["R_25", "R_75", "R_100"]
+SYMBOLS       = ["frxGBPUSD", "frxUSDJPY", "R_75"]   # GBP/USD, USD/JPY, Volatility 75
 GRANULARITY   = 300          # 5-minute candles
 CANDLE_COUNT  = 110
 BANKROLL      = 10           # the amount the percentages below apply to
@@ -220,6 +220,25 @@ def is_rest_period() -> bool:
     if start_min <= end_min:
         return start_min <= now_min < end_min
     return now_min >= start_min or now_min < end_min
+
+
+def forex_market_closed() -> bool:
+    """
+    True while the forex market is shut: from Friday 20:55 GMT to Sunday
+    21:10 GMT, plus the daily break 20:59-21:10 GMT. Only symbols that start
+    with "frx" are affected; the synthetic index R_75 trades around the clock.
+    """
+    now = datetime.now(timezone.utc)
+    wd, minute = now.weekday(), now.hour * 60 + now.minute
+    if wd == 5:                                    # Saturday
+        return True
+    if wd == 4 and minute >= 20 * 60 + 55:         # Friday after 20:55
+        return True
+    if wd == 6 and minute < 21 * 60 + 10:          # Sunday before 21:10
+        return True
+    if wd in (0, 1, 2, 3) and 20 * 60 + 59 <= minute < 21 * 60 + 10:
+        return True                                # daily break
+    return False
 
 
 # ====== ACCOUNT DISCOVERY ======
@@ -639,6 +658,13 @@ async def _attempt_trade(account_id: str, symbol: str, contract_type: str,
             info["contract_id"] = buy.get("contract_id")
             info["buy_price"] = buy.get("buy_price", ask_price)
         print(f"[{symbol}] Trade placed successfully:", buy_response)
+        # Safety check: the contract text must match the direction we meant.
+        longcode = (buy.get("longcode", "") if isinstance(buy, dict) else "")
+        text = longcode.lower()
+        if text and (("higher" in text) != (contract_type == "CALL")
+                     or ("lower" in text) != (contract_type == "PUT")):
+            print(f"[{symbol}] *** WARNING: sent {contract_type} but the "
+                  f"contract says: {longcode} - check the direction mapping! ***")
         return "ok", info
 
 
@@ -1060,6 +1086,8 @@ async def run_symbol_loop(symbol: str, account_id_holder: dict, risk: RiskManage
         try:
             if is_rest_period():
                 print(f"[{symbol}] Rest period active, skipping this candle.")
+            elif symbol.startswith("frx") and forex_market_closed():
+                print(f"[{symbol}] Forex market closed, skipping this candle.")
             else:
                 allowed, why = risk.can_trade()
                 if not allowed:
